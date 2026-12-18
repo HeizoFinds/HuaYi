@@ -5,23 +5,32 @@ import SwiftUI
 
 struct AccessInstructions {
   let pane: String
-  let add: String
-  let confirm: String
+  let usesOverride: Bool
+  static let settingsURL = URL(
+    string:
+      "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
+  )!
 
   init(version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) {
-    if (version.majorVersion, version.minorVersion) >= (27, 3) {
+    usesOverride = (version.majorVersion, version.minorVersion) >= (27, 3)
+    if usesOverride {
       pane = "System & App Protection Override"
-      add = "点「＋」，在最近请求中选择「划译」。"
-      confirm = "如需全局划词，先阅读完整控制权限的说明，确认后按系统提示验证。"
     } else if version.majorVersion >= 27 {
       pane = "Device Control and Data Access"
-      add = "在应用列表中添加或找到「划译」。"
-      confirm = "查看系统说明，按提示确认允许访问。"
     } else {
       pane = "辅助功能（Accessibility）"
-      add = "找到「划译」。若未列出，点「＋」添加应用。"
-      confirm = "打开「划译」旁边的开关，按系统提示验证。"
     }
+  }
+}
+
+struct SelectionTriggers: Equatable {
+  var drag = true
+  var doubleClick = true
+  var automatic: Bool { drag || doubleClick }
+
+  func accepts(distance: CGFloat, dragged: Bool, clickCount: Int) -> Bool {
+    if dragged && distance >= 2 { return drag }
+    return doubleClick && clickCount >= 2
   }
 }
 
@@ -31,55 +40,140 @@ struct AccessInstructions {
     case translated(String)
     case failed(String)
   }
-  enum Page { case trial, access }
+  enum Page { case preferences, trial }
+  enum Issue: String {
+    case empty = "没读到选区，请换一段可复制的正文"
+    case blocked = "取词受限，已跳过该选区"
+    case translation = "已读到选区，本机翻译未完成"
+  }
 
   @Published var trusted: Bool
+  @Published var setupPhase: SheetTracker.Phase = .add
   @Published var paused = false
   @Published var trial: Trial = .idle
-  @Published var page: Page = .trial
+  @Published var page: Page = .preferences
   @Published var translatedElsewhere = false
-  var finishDemo: ((String, NSPoint) -> Void)?
+  @Published var listenerUnavailable = false
+  @Published var lastIssue: Issue?
+  @Published var lastGesture: Date?
+  @Published var lastWake: Date?
+  @Published var triggers: SelectionTriggers {
+    didSet {
+      guard triggers != oldValue else { return }
+      defaults?.set(triggers.drag, forKey: "translateOnDrag")
+      defaults?.set(triggers.doubleClick, forKey: "translateOnDoubleClick")
+      triggersChanged?()
+    }
+  }
+  var triggersChanged: (() -> Void)?
+  var finishDemo: ((String, NSPoint?) -> Void)?
   let instructions: AccessInstructions
+  private let defaults: UserDefaults?
 
-  init(trusted: Bool, instructions: AccessInstructions = .init()) {
+  init(trusted: Bool, instructions: AccessInstructions = .init(), defaults: UserDefaults? = nil) {
     self.trusted = trusted
     self.instructions = instructions
+    self.defaults = defaults
+    self.triggers = SelectionTriggers(
+      drag: defaults?.object(forKey: "translateOnDrag") as? Bool ?? true,
+      doubleClick: defaults?.object(forKey: "translateOnDoubleClick") as? Bool ?? true)
+  }
+
+  // A system-requested restart can interrupt setup. Keep only a short-lived
+  // timestamp, never a supposed permission result or the user's selection.
+  private let setupResumeKey = "pendingSetupVerification"
+  func markSetupPending(at time: Date = Date()) {
+    if !trusted { defaults?.set(time, forKey: setupResumeKey) }
+  }
+  func endSetup() { defaults?.removeObject(forKey: setupResumeKey) }
+  func resumeSetupIfAuthorized(at now: Date = Date()) -> Bool {
+    guard let started = defaults?.object(forKey: setupResumeKey) as? Date else { return false }
+    endSetup()
+    return trusted && (0...1800).contains(now.timeIntervalSince(started))
+  }
+
+  var permissionLabel: String {
+    if !trusted { return "尚未获得取词权限" }
+    if paused { return "已授权，划词已暂停" }
+    if listenerUnavailable { return "已授权，监听未启动" }
+    if !triggers.automatic { return "已授权，仅手动翻译" }
+    return "已授权，可在其他应用取词"
   }
   func updateAccess(_ granted: Bool) {
-    if !granted { translatedElsewhere = false }
+    if granted != trusted { setupPhase = .add }
+    if !granted {
+      translatedElsewhere = false
+      lastIssue = nil
+      listenerUnavailable = false
+    }
     trusted = granted
+  }
+  func recordIssue(_ issue: Issue?) {
+    if issue != nil { translatedElsewhere = false }
+    lastIssue = issue
+  }
+  func beginSelection() {
+    lastGesture = Date()
+    lastIssue = nil
+    translatedElsewhere = false
   }
   func resetPendingTrial() {
     if trial == .working { trial = .idle }
   }
 }
 
+struct HuaYiIcon: View {
+  let size: CGFloat
+  var body: some View {
+    Image(nsImage: NSImage(named: "AppIcon") ?? NSApp.applicationIconImage)
+      .resizable().interpolation(.high).frame(width: size * 1.22, height: size * 1.22)
+      .frame(width: size, height: size).accessibilityHidden(true)
+  }
+}
+
+extension Color {
+  static func guideAccent(_ scheme: ColorScheme) -> Self {
+    scheme == .dark
+      ? Color(red: 0.35, green: 0.87, blue: 0.79)
+      : Color(red: 0.01, green: 0.41, blue: 0.36)
+  }
+}
+
+private struct GroupBoxSurface: ViewModifier {
+  func body(content: Content) -> some View {
+    content.frame(maxWidth: .infinity, alignment: .leading)
+      .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+      .overlay(RoundedRectangle(cornerRadius: 12).stroke(.primary.opacity(0.10), lineWidth: 1))
+  }
+}
+
 private final class DemoField: NSTextView {
   weak var model: GuideState?
   override func mouseDown(with event: NSEvent) {
+    let origin = event.locationInWindow
     super.mouseDown(with: event)
-    finish()
-  }
-  override func mouseUp(with event: NSEvent) {
-    super.mouseUp(with: event)
-    finish()
-  }
-  private func finish() {
-    guard let model, !model.paused else { return }
+    guard let model, let window else { return }
+    let end = window.mouseLocationOutsideOfEventStream
+    let distance = hypot(end.x - origin.x, end.y - origin.y)
+    guard
+      model.triggers.accepts(
+        distance: distance, dragged: distance >= 2, clickCount: event.clickCount)
+    else { return }
     let range = selectedRange()
     guard range.length > 0, NSMaxRange(range) <= (string as NSString).length,
       let selected = SelectionReader.clean((string as NSString).substring(with: range))
     else { return }
-    model.finishDemo?(selected, NSEvent.mouseLocation)
+    model.finishDemo?(selected, window.convertPoint(toScreen: end))
   }
 }
 
 private struct SampleText: NSViewRepresentable {
+  static let sentence = "The library opens at nine."
   let state: GuideState
   func makeNSView(context: Context) -> NSTextView {
-    let box = DemoField(frame: NSRect(x: 0, y: 0, width: 400, height: 38))
+    let box = DemoField(frame: NSRect(x: 0, y: 0, width: 390, height: 38))
     box.model = state
-    box.string = "The meeting starts at nine."
+    box.string = Self.sentence
     box.isRichText = false
     box.isEditable = false
     box.isSelectable = true
@@ -95,157 +189,108 @@ private struct SampleText: NSViewRepresentable {
   func updateNSView(_ nsView: NSTextView, context: Context) {}
 }
 
+/// A preferences window, opened on demand. The translation service lives in the menu bar.
 struct Guide: View {
+  static let size = NSSize(width: 472, height: 394)
   @ObservedObject var state: GuideState
-  var request: () -> Void
-  var closeWindow: () -> Void
-  var resume: () -> Void
+  let request: () -> Void
+  let showPage: (GuideState.Page) -> Void
+  let resume: () -> Void
   @Environment(\.colorScheme) private var scheme
-
-  private var accent: Color {
-    scheme == .dark
-      ? Color(red: 0.34, green: 0.86, blue: 0.79) : Color(red: 0.0, green: 0.38, blue: 0.37)
-  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      HStack(spacing: 10) {
-        ZStack {
-          RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(
-              LinearGradient(
-                colors: [
-                  Color(red: 0.04, green: 0.67, blue: 0.61),
-                  Color(red: 0.06, green: 0.34, blue: 0.73),
-                ], startPoint: .topLeading, endPoint: .bottomTrailing))
-          Image(systemName: "character.bubble.fill").font(.system(size: 20)).foregroundStyle(.white)
-        }.frame(width: 38, height: 38)
-        Text("划译").font(.system(size: 19, weight: .semibold))
-        Spacer()
-        Label("本机翻译", systemImage: "lock.fill")
-          .font(.system(size: 12, weight: .medium)).foregroundStyle(accent)
-      }.padding(.bottom, 24)
-      if state.paused {
-        pausedPage
-      } else if state.page == .trial {
-        trialPage
-      } else if !state.trusted {
-        accessPage
-      } else {
-        readyPage
-      }
-      Spacer(minLength: 10)
-      Divider().padding(.bottom, 16)
-      HStack(spacing: 12) { controls }.controlSize(.large)
+      if state.page == .trial { trial } else { preferences }
     }
-    .padding(.horizontal, 32).padding(.top, 34).padding(.bottom, 22)
-    .frame(width: 536, height: 492, alignment: .topLeading)
+    .padding(.horizontal, 22).padding(.vertical, 18)
+    .frame(width: Self.size.width, height: Self.size.height, alignment: .topLeading)
     .background(Color(nsColor: .windowBackgroundColor))
   }
-
-  private func heading(_ title: String, _ subtitle: String) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text(title).font(.system(size: 25, weight: .semibold))
-      Text(subtitle).font(.system(size: 14)).foregroundStyle(.secondary).lineSpacing(3)
-        .fixedSize(horizontal: false, vertical: true)
-    }.padding(.bottom, 19)
+  private func section(_ text: String) -> some View {
+    Text(text).font(.system(size: 12, weight: .semibold)).padding(.leading, 3)
+      .padding(.top, 17).padding(.bottom, 7)
   }
-  @ViewBuilder private var trialPage: some View {
-    heading("选中文字，松手看译文", "试着拖选下面这句话，或双击一个单词。这里无需授权。")
-    VStack(alignment: .leading, spacing: 6) {
-      Text("英语").font(.system(size: 12, weight: .medium)).foregroundStyle(accent)
-      SampleText(state: state).frame(height: 36)
-      Divider().padding(.vertical, 5)
-      HStack(spacing: 6) {
-        Text("简体中文").font(.system(size: 12, weight: .medium))
-        if case .translated = state.trial {
-          Image(systemName: "checkmark.circle.fill").font(.system(size: 12))
-            .accessibilityLabel("试译成功")
-        }
-      }.foregroundStyle(accent)
+  private func valueRow(_ name: String, _ value: String) -> some View {
+    HStack {
+      Text(name)
+      Spacer()
+      Text(value).font(.system(size: 12)).foregroundStyle(.secondary)
+    }.frame(height: 42)
+  }
+  private func switchRow(_ name: String, _ enabled: Binding<Bool>) -> some View {
+    HStack {
+      Text(name)
+      Spacer()
+      Toggle(name, isOn: enabled).labelsHidden().accessibilityLabel(name)
+    }.frame(height: 42)
+  }
+  @ViewBuilder private var preferences: some View {
+    HStack(spacing: 12) {
+      HuaYiIcon(size: 37)
+      VStack(alignment: .leading, spacing: 3) {
+        Text("跨应用划词").font(.system(size: 14, weight: .semibold))
+        Text(state.permissionLabel).font(.system(size: 12)).foregroundStyle(.secondary)
+      }
+      Spacer()
+      Button("打开设置助手…", action: request)
+        .buttonStyle(.borderedProminent).controlSize(.large)
+    }.padding(.horizontal, 14).frame(height: 70).modifier(GroupBoxSurface())
+    section("取词方式")
+    VStack(spacing: 0) {
+      switchRow("选中文字，松手翻译", $state.triggers.drag)
+      Divider()
+      switchRow("双击单词翻译", $state.triggers.doubleClick)
+    }.toggleStyle(.switch).controlSize(.regular).padding(.horizontal, 14).modifier(
+      GroupBoxSurface())
+    section("翻译")
+    VStack(spacing: 0) {
+      valueRow("源语言", "自动识别")
+      Divider()
+      valueRow("译文语言", "外语译成简体中文，中文译成英文")
+    }.padding(.horizontal, 14).modifier(GroupBoxSurface())
+    Spacer(minLength: 8)
+    HStack {
+      Label("本机翻译", systemImage: "checkmark.shield")
+        .font(.system(size: 12, weight: .medium)).foregroundStyle(Color.guideAccent(scheme))
+      Spacer()
+      if state.paused { Button("恢复划词", action: resume) }
+      Button("试译一句") { showPage(.trial) }
+    }
+  }
+
+  private var trialHint: String {
+    switch (state.triggers.drag, state.triggers.doubleClick) {
+    case (true, true): return "拖选英文或双击单词，译文会出现在鼠标旁。"
+    case (true, false): return "拖选下方英文，松开鼠标看译文。"
+    case (false, true): return "双击下方任意单词查看译文。"
+    case (false, false): return "两种自动取词方式均已关闭，可以手动试译整句。"
+    }
+  }
+
+  @ViewBuilder private var trial: some View {
+    Label("内置试译，无需跨应用权限", systemImage: "checkmark.shield")
+      .font(.callout).foregroundStyle(Color.guideAccent(scheme))
+    Text(trialHint).padding(.top, 12)
+    VStack(alignment: .leading, spacing: 8) {
+      Text("英语").font(.callout).foregroundStyle(.secondary)
+      SampleText(state: state).frame(height: 38)
+      Divider().padding(.vertical, 4)
+      Text("简体中文").font(.callout).foregroundStyle(.secondary)
       Group {
         switch state.trial {
-        case .idle:
-          Text("译文会显示在这里").foregroundStyle(.secondary)
-        case .working:
-          HStack {
-            ProgressView().controlSize(.small)
-            Text("正在本机翻译…")
-          }
-        case .translated(let output):
-          Text(output).fontWeight(.medium)
-        case .failed(let explanation):
-          Text(explanation).font(.system(size: 13)).lineLimit(3).fixedSize(
-            horizontal: false, vertical: true)
+        case .idle: Text("译文会显示在这里").foregroundStyle(.secondary)
+        case .working: ProgressView().controlSize(.small)
+        case .translated(let text): Text(text).fontWeight(.medium).textSelection(.enabled)
+        case .failed(let text): Text(text).font(.system(size: 13)).foregroundStyle(.secondary)
         }
-      }.font(.system(size: 18)).frame(maxWidth: .infinity, minHeight: 31, alignment: .leading)
-    }
-    .padding(.horizontal, 19).padding(.vertical, 16)
-    .background(
-      accent.opacity(scheme == .dark ? 0.08 : 0.055), in: RoundedRectangle(cornerRadius: 15)
-    )
-    .overlay(RoundedRectangle(cornerRadius: 15).stroke(accent.opacity(0.22), lineWidth: 1))
-    Text("外语自动译成简体中文，中文自动译成英文。")
-      .font(.system(size: 13)).foregroundStyle(.secondary).padding(.top, 15)
-  }
-
-  private func step(_ number: Int, _ text: String) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 11) {
-      Text(String(number)).font(.system(size: 12, weight: .semibold, design: .rounded))
-        .foregroundStyle(accent)
-        .frame(width: 23, height: 23).background(accent.opacity(0.12), in: Circle())
-      Text(text).font(.system(size: 14)).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
-    }
-  }
-
-  @ViewBuilder private var accessPage: some View {
-    heading("在其他应用里划词", "macOS 的全局权限允许访问数据并控制整台 Mac。划译用它读取选区，不记录按键或翻译历史。你可以跳过这一步。")
-    VStack(alignment: .leading, spacing: 12) {
-      step(1, "在「系统设置 → 隐私与安全性」中打开\n" + state.instructions.pane + "。")
-      step(2, state.instructions.add)
-      step(3, state.instructions.confirm)
-    }
-    Text("可在同一位置撤销权限。系统若要求重启应用，请重新打开划译。")
-      .font(.system(size: 12)).foregroundStyle(.secondary).padding(.top, 16)
-      .fixedSize(horizontal: false, vertical: true)
-  }
-
-  @ViewBuilder private var readyPage: some View {
-    heading(
-      state.translatedElsewhere ? "跨应用翻译已生效" : "去其他应用试一次",
-      state.translatedElsewhere ? "你已经在其他应用中完成了一次翻译。" : "系统已授权。切到浏览器或文稿里，选一段能复制的正文。")
-    VStack(alignment: .leading, spacing: 16) {
-      step(1, "拖选一句话，或双击单词。松手后，译文会在鼠标旁出现。")
-      step(2, "点一下其他位置，或滚动原页面，就能收起译文。")
-      step(3, "关闭这个窗口后，在菜单栏点「划译」可暂停、试译或退出。")
-    }
-    Text("图片、密码框及部分没有提供选区的界面无法取词。")
-      .font(.system(size: 13)).foregroundStyle(.secondary).padding(.top, 22)
-  }
-
-  @ViewBuilder private var pausedPage: some View {
-    heading("划词已暂停", "恢复后，你可以继续在这里试译。")
-    Text("暂停期间，划译停止监听跨应用的鼠标动作。").font(.system(size: 14))
-  }
-
-  @ViewBuilder private var controls: some View {
-    if state.paused {
+      }.font(.system(size: 18)).frame(minHeight: 38, alignment: .leading)
+    }.padding(20).modifier(GroupBoxSurface()).padding(.top, 18)
+    Spacer()
+    HStack {
+      Button("返回设置") { showPage(.preferences) }
       Spacer()
-      Button("恢复划词", action: resume).buttonStyle(.borderedProminent)
-    } else if state.page == .trial {
-      Button("留在菜单栏", action: closeWindow).buttonStyle(.plain)
-      Spacer()
-      Button(state.trusted ? "查看使用方法" : "设置跨应用划词") { state.page = .access }
+      Button("试译整句") { state.finishDemo?(SampleText.sentence, nil) }
         .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-    } else {
-      Button("返回试译") { state.page = .trial }.buttonStyle(.plain)
-      Spacer()
-      if state.trusted {
-        Button("完成", action: closeWindow).buttonStyle(.borderedProminent)
-      } else {
-        Button("稍后再说", action: closeWindow).buttonStyle(.plain)
-        Button("打开系统设置…", action: request).buttonStyle(.borderedProminent)
-      }
     }
   }
 }

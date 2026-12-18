@@ -7,7 +7,7 @@ if [[ "$(uname -m)" != "arm64" ]]; then
   exit 1
 fi
 out="$PWD/build"
-app="$out/划译.app"
+app="$out/HuaYi.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$out/cache" "$out/AppIcon.iconset"
 cp Resources/Info.plist "$app/Contents/Info.plist"
 cp LICENSE "$app/Contents/Resources/LICENSE.txt"
@@ -19,4 +19,4 @@ xcrun swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.4 \
   -module-cache-path "$out/cache" -O Sources/*.swift -o "$app/Contents/MacOS/HuaYi"
 codesign --force --sign - --options runtime --timestamp=none "$app"
 codesign --verify --strict "$app"
-echo "构建完成，文件位于 build/划译.app。"
+echo "构建完成，文件位于 build/HuaYi.app。"

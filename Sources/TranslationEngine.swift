@@ -58,11 +58,18 @@ enum LocalFailure: Error {
 final class OfflineTranslator {
   private let high = LanguageAvailability(preferredStrategy: .highFidelity)
   private let fast = LanguageAvailability(preferredStrategy: .lowLatency)
+  private var activeSession: TranslationSession?
+
+  func cancel() {
+    activeSession?.cancel()
+    activeSession = nil
+  }
 
   func translate(_ text: String, using pair: LanguagePair) async throws -> String {
     let source = Locale.Language(identifier: pair.source)
     let target = Locale.Language(identifier: pair.target)
     let preferred = await high.status(from: source, to: target)
+    try Task.checkCancellation()
     let strategy: TranslationSession.Strategy
     if preferred == .installed {
       strategy = .highFidelity
@@ -77,11 +84,15 @@ final class OfflineTranslator {
     try Task.checkCancellation()
     let session = TranslationSession(
       installedSource: source, target: target, preferredStrategy: strategy)
-    defer { session.cancel() }
+    activeSession = session
+    defer {
+      if activeSession === session { cancel() }
+    }
     var pieces: [String] = []
     for segment in Self.segments(text) {
       try Task.checkCancellation()
       let response = try await session.translate(segment)
+      try Task.checkCancellation()
       pieces.append(response.targetText)
     }
     return pieces.joined(separator: "\n")
